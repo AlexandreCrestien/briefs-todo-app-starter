@@ -1,5 +1,7 @@
 """Unit tests for the CRUD layer (no HTTP)."""
 
+from datetime import datetime, timezone
+
 import crud
 from schemas import TodoCreate, TodoUpdate
 
@@ -61,3 +63,74 @@ def test_delete_todo(db_session):
 
 def test_delete_todo_returns_false_when_missing(db_session):
     assert crud.delete_todo(db_session, 9999) is False
+
+
+# ── Deadline & Recurrence ─────────────────────────────────────────────────────
+
+
+
+def test_create_todo_with_deadline_and_recurrence(db_session):
+    deadline = datetime(2026, 7, 4, 18, 0, 0, tzinfo=timezone.utc)
+    todo = crud.create_todo(
+        db_session,
+        TodoCreate(title="Weekly report", deadline=deadline, recurrence="weekly"),
+    )
+    assert todo.deadline == deadline.replace(tzinfo=None)
+    assert todo.recurrence == "weekly"
+
+
+def test_update_todo_sets_deadline(db_session):
+    todo = crud.create_todo(db_session, TodoCreate(title="No deadline"))
+    deadline = datetime(2026, 12, 31, 23, 59, 0, tzinfo=timezone.utc)
+    updated = crud.update_todo(db_session, todo.id, TodoUpdate(deadline=deadline))
+    assert updated is not None
+    assert updated.deadline == deadline.replace(tzinfo=None)
+
+
+def test_complete_daily_todo_creates_next_occurrence(db_session):
+    deadline = datetime(2026, 7, 1, 9, 0, 0, tzinfo=timezone.utc)
+    todo = crud.create_todo(
+        db_session,
+        TodoCreate(title="Daily standup", deadline=deadline, recurrence="daily"),
+    )
+    crud.update_todo(db_session, todo.id, TodoUpdate(completed=True))
+    todos = crud.get_todos(db_session)
+    standups = [t for t in todos if t.title == "Daily standup"]
+    assert len(standups) == 2
+    next_todo = next(t for t in standups if not t.completed)
+    assert next_todo.deadline.day == 2
+
+
+def test_complete_weekly_todo_creates_next_occurrence(db_session):
+    deadline = datetime(2026, 7, 1, 9, 0, 0, tzinfo=timezone.utc)
+    todo = crud.create_todo(
+        db_session,
+        TodoCreate(title="Weekly sync", deadline=deadline, recurrence="weekly"),
+    )
+    crud.update_todo(db_session, todo.id, TodoUpdate(completed=True))
+    todos = crud.get_todos(db_session)
+    syncs = [t for t in todos if t.title == "Weekly sync"]
+    assert len(syncs) == 2
+    next_todo = next(t for t in syncs if not t.completed)
+    assert next_todo.deadline.day == 8
+
+
+def test_complete_monthly_todo_creates_next_occurrence(db_session):
+    deadline = datetime(2026, 7, 1, 9, 0, 0, tzinfo=timezone.utc)
+    todo = crud.create_todo(
+        db_session,
+        TodoCreate(title="Monthly review", deadline=deadline, recurrence="monthly"),
+    )
+    crud.update_todo(db_session, todo.id, TodoUpdate(completed=True))
+    todos = crud.get_todos(db_session)
+    reviews = [t for t in todos if t.title == "Monthly review"]
+    assert len(reviews) == 2
+    next_todo = next(t for t in reviews if not t.completed)
+    assert next_todo.deadline.month == 8
+
+
+def test_complete_todo_without_recurrence_no_duplicate(db_session):
+    todo = crud.create_todo(db_session, TodoCreate(title="One-shot task"))
+    crud.update_todo(db_session, todo.id, TodoUpdate(completed=True))
+    todos = crud.get_todos(db_session)
+    assert len([t for t in todos if t.title == "One-shot task"]) == 1

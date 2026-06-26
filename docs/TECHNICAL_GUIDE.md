@@ -10,17 +10,19 @@ Detailed guide for technical implementation aspects.
 | ASGI Server | Uvicorn | >= 0.34.0 |
 | ORM | SQLAlchemy | >= 2.0.0 |
 | Validation | Pydantic | >= 2.0.0 |
+| Logging | python-json-logger | >= 4.1.0 |
 | Database | SQLite (built-in) / PostgreSQL (optional) | - / 16 |
 | Frontend | SvelteKit (Svelte 5 runes) | ^2.15 (svelte ^5.16) |
 | Styling | Tailwind CSS | ^4.0 |
 | Bundler | Vite | ^6.0 |
 | Language (frontend) | TypeScript | ^5.7 |
-| Python | CPython | >= 3.10 |
-| Node | Node.js | >= 20 |
-| Package Manager | Bun (root tooling) / npm (web/) | >= 1.1 / >= 10 |
-| Git Hooks | Husky | ^9.1 |
-| Commit Lint | commitlint | ^20.4 |
-| Markdown Lint | markdownlint-cli | ^0.48 |
+| Linter (frontend) | ESLint 9 (flat config) | ^9.0 |
+| Formatter | Prettier | ^3.0 |
+| Python | CPython | >= 3.12 |
+| Node | Node.js | >= 22 |
+| Package Manager | npm (root + web/) | >= 10 |
+| Commit Lint | commitlint | ^19.0 |
+| CI | GitHub Actions | — |
 
 ---
 
@@ -37,6 +39,40 @@ Detailed guide for technical implementation aspects.
 The Vite dev server proxies `/api/*` requests to the FastAPI service, so the API needs no CORS
 configuration during development. In production, serve the SvelteKit build behind the same origin
 as the API (reverse proxy) or enable CORS on the FastAPI app.
+
+---
+
+## Docker Compose
+
+The project ships a production-grade `docker-compose.yml` with three services on two isolated
+networks:
+
+```text
+┌─────────────────── frontend network ─────────────────────┐
+│                                                           │
+│  web (Nginx :8080)  ──/api/──▶  api (:8000)              │
+│                                  │                        │
+└──────────────────────────────────┼────────────────────────┘
+                    ┌── backend network ──┐
+                    │  db (Postgres :5432) │
+                    └──────────────────────┘
+```
+
+- **`db`**: PostgreSQL 16-alpine, credentials from `.env`, data in named volume `pgdata`,
+  health-checked before the API starts.
+- **`api`**: Built from `api/Dockerfile`, receives `DATABASE_URL` from `.env`.
+- **`web`**: Built from `web/Dockerfile` (static SvelteKit build served by Nginx). Nginx proxies
+  `/api/` to `http://api:8000/`.
+
+`docker-compose.override.yml` extends the base config for local dev: exposes PostgreSQL on
+`localhost:5432` and configure `develop.watch` pour le hot reload (voir section Dev Environment).
+
+### Environment setup
+
+```bash
+cp .env.example .env   # Fill POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB / DATABASE_URL
+docker compose up --build
+```
 
 ---
 
@@ -70,10 +106,17 @@ def get_db():
 
 ### Models (`models.py`)
 
+Trois modèles SQLAlchemy :
+
 ```python
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
-from sqlalchemy.sql import func
-from database import Base
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(254), unique=True, nullable=False, index=True)
+    password_hash = Column(String, nullable=False)
+    avatar_path = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Todo(Base):
@@ -85,85 +128,138 @@ class Todo(Base):
     completed = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    # Partie 4 — sous-tâches / assignation / progression
+    parent_id = Column(Integer, ForeignKey("todos.id"), nullable=True)
+    assigned_to = Column(Integer, ForeignKey("users.id"), nullable=True)
+    progress = Column(Integer, default=0, nullable=False)
+
+
+class TodoDependency(Base):
+    __tablename__ = "todo_dependencies"
+    __table_args__ = (UniqueConstraint("blocker_id", "blocked_id"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    blocker_id = Column(Integer, ForeignKey("todos.id", ondelete="CASCADE"), nullable=False)
+    blocked_id = Column(Integer, ForeignKey("todos.id", ondelete="CASCADE"), nullable=False)
 ```
 
 ### Schemas (`schemas.py`)
 
 ```python
-from datetime import datetime
-from pydantic import BaseModel, Field
+# Auth / users
+class UserCreate(BaseModel):
+    email: EmailStr
+    pwd: str = Field(..., alias="password")
 
+class UserResponse(BaseModel):
+    id: int
+    email: str
+    avatar_url: str | None = None
+    created_at: datetime
 
-class TodoBase(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
-    description: str | None = Field(None, max_length=500)
-    completed: bool = False
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
 
-
+# Todos (étendus)
 class TodoCreate(TodoBase):
-    pass
-
-
-class TodoUpdate(BaseModel):
-    title: str | None = Field(None, min_length=1, max_length=200)
-    description: str | None = Field(None, max_length=500)
-    completed: bool | None = None
-
+    parent_id: int | None = None
+    assigned_to: int | None = None
 
 class TodoResponse(TodoBase):
     id: int
     created_at: datetime
     updated_at: datetime | None = None
+    parent_id: int | None = None
+    assigned_to: int | None = None
+    progress: int = 0
+    assigned_user: UserResponse | None = None
 
-    model_config = {"from_attributes": True}
+# Dépendances
+class DependencyCreate(BaseModel):
+    blocker_id: int
+
+class DependencyResponse(BaseModel):
+    id: int
+    blocker_id: int
+    blocked_id: int
+```
+
+### Authentification (`auth.py`)
+
+Module dédié à la gestion JWT et bcrypt, sans dépendances FastAPI directes (sauf `Depends`).
+
+| Fonction | Rôle |
+|----------|------|
+| `hash_password(plain)` | bcrypt hash |
+| `verify_password(plain, hashed)` | bcrypt verify |
+| `create_access_token(user_id)` | JWT HS256, expire 24h |
+| `get_current_user_id(token)` | Décode le JWT → `int \| None` |
+| `require_current_user_id(token)` | Dépendance FastAPI, lève 401 si absent |
+
+La clé de signature est lue depuis `JWT_SIGNING_KEY` (variable d'env). Un fallback dev est
+fourni pour les tests locaux — **ne jamais utiliser en production sans override**.
+
+Stockage des avatars : `api/avatars/` (configurable via `AVATAR_DIR`).
+
+### Logging (`main.py`)
+
+Au démarrage, `main.py` configure le logging Python pour émettre du JSON structuré vers stdout.
+Chaque requête HTTP est loguée par un middleware avec `method`, `path`, `status` et `duration_ms`.
+
+```python
+from pythonjsonlogger import jsonlogger
+
+def _setup_logging() -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    formatter = jsonlogger.JsonFormatter(
+        fmt="%(asctime)s %(name)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%SZ",
+    )
+    handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(logging.INFO)
+```
+
+### Health check (`GET /health`)
+
+Endpoint de santé utilisé par le healthcheck Docker et les outils de monitoring externes.
+Pinge la base de données (`SELECT 1`) et retourne 200 ou 503 si la DB est indisponible.
+
+```python
+@app.get("/health", tags=["monitoring"])
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    return {"status": "ok", "database": "ok"}
 ```
 
 ### Endpoints (`main.py`)
 
-```python
-from fastapi import FastAPI, Depends, HTTPException
-from sqlalchemy.orm import Session
+| Method | Path | Auth | Status | Description |
+|--------|------|------|--------|-------------|
+| GET | `/health` | — | 200 / 503 | Health check |
+| POST | `/auth/register` | — | 201 / 409 | Inscription |
+| POST | `/auth/login` | — | 200 / 401 | Login → JWT |
+| POST | `/auth/logout` | — | 200 | Logout stateless |
+| GET | `/users/me` | ✓ | 200 / 401 | Profil courant |
+| POST | `/users/me/avatar` | ✓ | 200 | Upload avatar (multipart) |
+| GET | `/users/{id}/avatar` | — | 200 / 404 | Téléchargement avatar |
+| GET | `/todos` | — | 200 | Liste todos racines |
+| GET | `/todos/{id}` | — | 200 / 404 | Un todo |
+| POST | `/todos` | — | 201 / 422 | Créer todo |
+| PUT | `/todos/{id}` | — | 200 / 404 | Modifier todo |
+| DELETE | `/todos/{id}` | — | 204 / 404 | Supprimer todo |
+| GET | `/todos/{id}/subtasks` | — | 200 / 404 | Sous-tâches |
+| POST | `/todos/{id}/subtasks` | — | 201 / 404 | Créer sous-tâche |
+| GET | `/todos/{id}/dependencies` | — | 200 / 404 | Bloquants/bloqués |
+| POST | `/todos/{id}/dependencies` | — | 201 / 404 | Ajouter bloquant |
+| DELETE | `/todos/dependencies/{dep_id}` | — | 204 / 404 | Supprimer dépendance |
 
-import crud
-import schemas
-from database import Base, engine, get_db
-
-Base.metadata.create_all(bind=engine)
-
-app = FastAPI(title="To-Do API", version="0.1.0")
-
-
-@app.get("/todos", response_model=list[schemas.TodoResponse])
-def list_todos(db: Session = Depends(get_db)):
-    return crud.get_todos(db)
-
-
-@app.get("/todos/{todo_id}", response_model=schemas.TodoResponse)
-def get_todo(todo_id: int, db: Session = Depends(get_db)):
-    todo = crud.get_todo(db, todo_id)
-    if not todo:
-        raise HTTPException(status_code=404, detail="Todo not found")
-    return todo
-
-
-@app.post("/todos", response_model=schemas.TodoResponse, status_code=201)
-def create_todo(todo: schemas.TodoCreate, db: Session = Depends(get_db)):
-    return crud.create_todo(db, todo)
-
-
-@app.put("/todos/{todo_id}", response_model=schemas.TodoResponse)
-def update_todo(todo_id: int, todo: schemas.TodoUpdate, db: Session = Depends(get_db)):
-    updated = crud.update_todo(db, todo_id, todo)
-    if not updated:
-        raise HTTPException(status_code=404, detail="Todo not found")
-    return updated
-
-
-@app.delete("/todos/{todo_id}", status_code=204)
-def delete_todo(todo_id: int, db: Session = Depends(get_db)):
-    if not crud.delete_todo(db, todo_id):
-        raise HTTPException(status_code=404, detail="Todo not found")
-```
+La documentation Swagger interactive est disponible sur `http://localhost:8000/docs`.
 
 ---
 
@@ -204,30 +300,49 @@ default token set.
 
 ### Typed Fetch Client (`src/lib/api.ts`)
 
-```ts
-import type { Todo, TodoCreate, TodoUpdate } from './types';
+Le client gère automatiquement le token JWT via un module-level `_token` :
 
-const BASE = '/api';
+```ts
+let _token: string | null = null;
+export function setToken(t: string | null) { _token = t; }
+export function getToken(): string | null { return _token; }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init
-  });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', ...init?.headers };
+  if (_token) headers['Authorization'] = `Bearer ${_token}`;
+  const res = await fetch(`${BASE}${path}`, { ...init, headers });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${await res.text()}`);
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  // Auth
+  register: (payload: UserCreate) => request<User>('/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
+  login: (payload: UserCreate) => request<TokenResponse>('/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
+  getMe: () => request<User>('/users/me'),
+  uploadAvatar: (file: File) => { /* FormData + requestForm */ },
+
+  // Todos
   listTodos: () => request<Todo[]>('/todos'),
-  createTodo: (payload: TodoCreate) =>
-    request<Todo>('/todos', { method: 'POST', body: JSON.stringify(payload) }),
-  updateTodo: (id: number, payload: TodoUpdate) =>
-    request<Todo>(`/todos/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  deleteTodo: (id: number) => request<void>(`/todos/${id}`, { method: 'DELETE' })
+  createTodo: (payload: TodoCreate) => request<Todo>('/todos', { method: 'POST', body: JSON.stringify(payload) }),
+  updateTodo: (id: number, payload: TodoUpdate) => request<Todo>(`/todos/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteTodo: (id: number) => request<void>(`/todos/${id}`, { method: 'DELETE' }),
+
+  // Subtasks
+  listSubtasks: (parentId: number) => request<Todo[]>(`/todos/${parentId}/subtasks`),
+  createSubtask: (parentId: number, payload: TodoCreate) => request<Todo>(`/todos/${parentId}/subtasks`, { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Dependencies
+  getDependencies: (todoId: number) => request<DependencyInfo>(`/todos/${todoId}/dependencies`),
+  addDependency: (todoId: number, payload: DependencyCreate) => request<DependencyResponse>(`/todos/${todoId}/dependencies`, { method: 'POST', body: JSON.stringify(payload) }),
+  removeDependency: (depId: number) => request<void>(`/todos/dependencies/${depId}`, { method: 'DELETE' }),
 };
 ```
+
+Le token est persisté dans `localStorage` via `src/lib/auth.ts` (`persistToken`, `clearToken`,
+`loadPersistedToken`) et restauré au montage de la page via `$effect`.
 
 ### Reactive State (Svelte 5 runes)
 
@@ -254,72 +369,51 @@ The main page uses runes for reactive state and derived values:
 
 ---
 
-## CI/CD
+## Dev Environment — docker compose watch
 
-### Lint Workflow
+En développement Docker, `docker compose watch` (Compose 2.22+) synchronise les fichiers sans
+redémarrer les conteneurs :
 
-The project runs linting on every push and PR to `develop` and `main`:
-
-```yaml
-# .github/workflows/lint.yml
-name: Lint
-
-on:
-  push:
-    branches: [develop, main]
-  pull_request:
-    branches: [develop, main]
-
-jobs:
-  markdownlint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
-      - run: bun run lint:md
-
-  yamllint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - run: pip install yamllint
-      - run: yamllint .
+```bash
+docker compose watch
 ```
 
-### Future Workflows
+Comportements configurés dans `docker-compose.override.yml` :
 
-- **Frontend type-check** - `npm run check` on PR
-- **Frontend build** - `npm run build` on PR
-- **Python lint** - Ruff on PR
-- **Integration tests** - End-to-end via Playwright
+| Service | Action | Déclencheur |
+|---------|--------|-------------|
+| `api` | `sync` → uvicorn `--reload` prend le relais | Modification de `./api/*.py` |
+| `api` | `rebuild` | Modification de `pyproject.toml` ou `uv.lock` |
+| `web` | `rebuild` | Modification de `web/src/` ou `web/package.json` |
 
 ---
 
-## Git Hooks
+## CI/CD
 
-### Pre-commit Hook
+Le workflow `.github/workflows/ci.yml` s'exécute sur chaque push et PR vers `main` et `develop`.
 
-Husky runs lint-staged automatically on commit:
+### Jobs
 
-```json
-{
-  "lint-staged": {
-    "*.md": "markdownlint --fix",
-    "*.{yml,yaml}": "yamllint"
-  }
-}
+| Job | Ce qu'il fait |
+|-----|---------------|
+| `api-lint-test` | Ruff + pytest avec couverture (seuil 80%) |
+| `web-lint-test` | svelte-check + ESLint + vitest |
+| `commit-lint` | Valide les messages de commit de la PR (Conventional Commits) |
+
+### Commitlint
+
+Les commits doivent suivre le format Conventional Commits :
+
+```
+<type>(<scope>): <description>
 ```
 
-### Commit-msg Hook
+Types autorisés : `feat` `fix` `docs` `style` `refactor` `perf` `test` `chore` `ci` `build` `revert`
 
-Commitlint validates commit messages (Gitmoji or Conventional format).
-
-### Setup
-
-```bash
-bun install  # Runs "husky" automatically via prepare script
-```
+Exemples valides :
+- `feat(api): add pagination to /todos`
+- `fix(web): prevent double submit on form`
+- `ci: add coverage threshold to pytest job`
 
 ---
 
@@ -328,35 +422,36 @@ bun install  # Runs "husky" automatically via prepare script
 ### Feature Development
 
 ```bash
-git checkout main
-git pull origin main
+git checkout develop
+git pull origin develop
 git checkout -b feature/description
 
-# API
-cd api
-source .venv/bin/activate  # or create one with `python -m venv .venv`
-uvicorn main:app --reload
+# Option A — Docker (recommandé, tout inclus)
+docker compose watch
 
-# Frontend (in another terminal)
-cd web
-npm run dev
+# Option B — local sans Docker
+# Terminal 1 — API
+cd api && uv run uvicorn main:app --reload
+# Terminal 2 — Frontend
+cd web && npm run dev
 
-# Lint and commit
-bun run lint
-bun run commit
 git push origin feature/description
+# Ouvrir une PR vers develop
 ```
 
 ### Pre-commit Checklist
 
-- [ ] `bun run lint` passes
-- [ ] `cd web && npm run check` passes
-- [ ] `cd web && npm run build` succeeds
-- [ ] API endpoints respond correctly (`curl http://localhost:8000/todos`)
-- [ ] Web UI loads and functions at <http://localhost:5173>
-- [ ] Documentation updated if needed
-- [ ] No sensitive data committed
+- [ ] `cd api && uv run ruff check .` passe
+- [ ] `cd api && uv run pytest` passe (couverture ≥ 80%)
+- [ ] `cd api && uv run pytest tests/test_bdd_login_avatar.py tests/test_bdd_subtasks.py` — specs BDD passent
+- [ ] `cd web && npm run check` passe (TypeScript + svelte-check)
+- [ ] `cd web && npm run lint` passe (ESLint)
+- [ ] `cd web && npm run format:check` passe (Prettier)
+- [ ] `cd web && npm run test` — specs BDD vitest passent
+- [ ] Message de commit respecte le format Conventional Commits
+- [ ] `GET /health` répond 200 si Docker tourne
+- [ ] Aucun secret dans les fichiers stagés
 
 ---
 
-*Last updated: 2026-04-29*
+*Last updated: 2026-06-25*

@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import models  # noqa: F401 – registers User, Todo, TodoDependency with Base
 from database import Base, get_db
 from main import app
 
@@ -38,3 +39,9 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def context() -> dict:
+    """Shared mutable context dict for passing state between BDD steps."""
+    return {}

@@ -9,12 +9,19 @@ Complete guide for AI assistants working on this repository.
 | [`AGENTS.md`](./AGENTS.md) | AI Guide | This file - conventions and rules for AI agents |
 | [`PROJECT_STRUCTURE.md`](./PROJECT_STRUCTURE.md) | Architecture | Directory and file organization |
 | [`CONVENTIONS.md`](./CONVENTIONS.md) | Code style | Naming conventions, code style, git |
-| [`TECHNICAL_GUIDE.md`](./TECHNICAL_GUIDE.md) | Implementation | API, database, frontend, CI/CD |
+| [`TECHNICAL_GUIDE.md`](./TECHNICAL_GUIDE.md) | Implementation | API, database, Docker, frontend, CI/CD |
 | [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) | UI/UX | Tailwind tokens and component styling |
 | [`COMPONENT_REFERENCE.md`](./COMPONENT_REFERENCE.md) | Components | API endpoints and Svelte components |
 | [`FEATURES.md`](./FEATURES.md) | Features | Epics, user stories, feature status |
 | [`SCREEN_FLOW.md`](./SCREEN_FLOW.md) | Navigation | Web app screen flows |
 | [`TASKS.md`](./TASKS.md) | Tasks | Task tracking and backlog |
+
+### Sub-directory guides (hierarchical AGENTS.md)
+
+| File | Scope |
+|------|-------|
+| [`../api/AGENTS.md`](../api/AGENTS.md) | API — uv commands, file responsibilities, CRUD pattern, test fixtures |
+| [`../web/AGENTS.md`](../web/AGENTS.md) | Frontend — npm commands, Svelte 5 runes, Vite proxy, Tailwind v4, vitest |
 
 ---
 
@@ -44,6 +51,12 @@ Complete guide for AI assistants working on this repository.
 ### Available Commands
 
 ```bash
+# Docker (full stack — PostgreSQL + API + web)
+docker compose up --build          # Build and start all services
+docker compose up --build -d       # Background
+docker compose down -v             # Stop and remove volumes
+docker compose logs -f api         # Follow API logs
+
 # Repo-level lint tooling (root)
 bun install           # Install lint dependencies
 bun run lint          # Lint markdown and yaml
@@ -53,18 +66,67 @@ bun run lint:yaml     # Lint yaml files
 bun run lint:commit   # Validate last commit message
 bun run commit        # Interactive gitmoji commit
 
-# API (from api/)
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn main:app --reload          # http://localhost:8000
+# API (from api/) — uses uv, not pip
+uv sync                            # Install / sync deps
+uv run uvicorn main:app --reload   # http://localhost:8000
+uv run pytest                      # Run tests (in-memory SQLite)
+uv run ruff check .                # Lint Python
 
 # Frontend (from web/)
 npm install
 npm run dev                        # http://localhost:5173
 npm run check                      # svelte-check + tsc
 npm run build                      # Production build
-npm run preview                    # Preview the production build
+npm run test                       # Run vitest unit tests
 ```
+
+---
+
+## MCP Servers
+
+Three servers configured in `.mcp.json`. Enable locally via `enabledMcpjsonServers` in
+`.claude/settings.local.json`.
+
+| Server | Tool prefix | Requires | Use for |
+|--------|-------------|----------|---------|
+| `postgres` | `mcp__postgres__query` | `docker compose up -d db` | Inspection live DB |
+| `fetch` | `mcp__fetch__fetch` | — | Tester endpoints API, fetcher docs externes |
+| `github` | `mcp__github__*` | `GITHUB_TOKEN` dans le shell | PRs, issues, code review |
+
+---
+
+## Skills & Commands (`.claude/commands/`)
+
+### Skills (auto-déclenchées)
+
+L'IA invoque ces skills automatiquement après modification des fichiers ciblés :
+
+| Fichier | Déclenché après | Action |
+|---------|-----------------|--------|
+| `check-api.md` | Modification de `api/*.py` | `ruff check` + `pytest` |
+| `check-web.md` | Modification de `web/src/**` | `npm run check` + `npm run test` |
+| `check-docker.md` | Modification de `Dockerfile*`, `docker-compose*`, `nginx.conf` | `docker compose config` + `build` |
+
+### Commands (invocation manuelle)
+
+| Commande | Rôle |
+|----------|------|
+| `/project:stack-reset` | Arrêt + suppression volumes + rebuild complet |
+| `/project:db-seed` | Insère 5 todos de test (mix actifs/complétés) |
+
+---
+
+## Security Hooks (`.claude/hooks/`)
+
+Trois hooks `PreToolUse` câblés dans `.claude/settings.json` — s'exécutent à chaque appel outil :
+
+| Script | Sur | Protège contre |
+|--------|-----|----------------|
+| `check-secrets-bash.sh` | Bash | `git add .env*`, `rm .gitignore` |
+| `check-secrets-write.sh` | Write | Écriture dans `.env`, secrets hardcodés (password, token, API key) |
+| `check-secrets-edit.sh` | Edit | Édition de `.env`, injection de secrets via `new_string` |
+
+Patterns détectés : `password=`, `secret=`, `api_key=`, `access_token=`, `sk-*`, `ghp_*`, `AKIA*`.
 
 ---
 
@@ -92,9 +154,10 @@ Development conventions. Key points:
 
 Technical implementation guide. Key points:
 
+- **Docker Compose**: three-service stack (db / api / web) on two isolated networks
 - **API**: FastAPI endpoints, SQLAlchemy models, Pydantic schemas
-- **Database**: SQLite by default, Postgres via `DATABASE_URL`
-- **Frontend**: SvelteKit routes, typed fetch client, Vite proxy `/api`
+- **Database**: SQLite locally, PostgreSQL in Docker via `DATABASE_URL`
+- **Frontend**: SvelteKit routes, typed fetch client, Vite proxy `/api`, Nginx in prod
 - **CI/CD**: GitHub Actions workflows (lint on push/PR)
 
 ### DESIGN_SYSTEM.md
@@ -133,9 +196,10 @@ Web app navigation and user flows. Key points:
 
 Project tracking. Key points:
 
-- API implementation
-- SvelteKit + Tailwind frontend
-- Tooling and CI/CD
+- Docker Compose orchestration (db + api + web), network isolation, security hardening
+- API implementation (SQLAlchemy, Pydantic, FastAPI routes)
+- SvelteKit + Tailwind frontend (SPA mode, Nginx proxy)
+- Optional: cloud deployment (Railway), Docker Hub image push
 
 ---
 
