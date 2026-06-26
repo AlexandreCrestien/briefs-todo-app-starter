@@ -79,6 +79,47 @@ class TodoCreate(BaseModel):
 
 ---
 
+## Code Formatting
+
+### Python
+
+Ruff gère à la fois le lint et le formatage Python :
+
+```bash
+cd api && uv run ruff check .   # lint
+cd api && uv run ruff format .  # formatage (facultatif, ruff check --fix couvre l'essentiel)
+```
+
+### TypeScript / Svelte
+
+Prettier formate tout le frontend. ESLint détecte les erreurs logiques.
+
+```bash
+cd web && npm run lint          # ESLint — erreurs logiques
+cd web && npm run format        # Prettier — formatage (écriture)
+cd web && npm run format:check  # Prettier — vérification seule (CI)
+```
+
+Config : `web/.prettierrc` (singleQuote, semi, tabWidth 2) + `web/eslint.config.js` (flat config ESLint 9).
+
+---
+
+## Python Package Management
+
+The API uses **`uv`** (not pip, not poetry). All dependency commands run through uv:
+
+```bash
+uv sync              # Install deps from uv.lock
+uv add <package>     # Add a runtime dependency
+uv add --dev <pkg>   # Add a dev dependency
+uv run <command>     # Run a command in the venv (pytest, ruff, uvicorn)
+```
+
+Dependencies are declared in `api/pyproject.toml` and locked in `api/uv.lock`. Both files are
+committed to Git.
+
+---
+
 ## Docker Conventions
 
 ### Dockerfile Best Practices
@@ -106,8 +147,10 @@ class TodoCreate(BaseModel):
 
 - Unit tests: `test_*.py`
 - Integration tests: `test_*_integration.py`
+- BDD step definitions: `test_bdd_*.py` (Python) / `*.test.ts` in `tests/steps/` (TypeScript)
+- Gherkin feature files: `tests/features/*.feature`
 
-### Test Structure
+### Test Structure (unit/integration)
 
 ```python
 class TestTodoCrud:
@@ -129,6 +172,62 @@ class TestTodoCrud:
         with pytest.raises(ValidationError):
             TodoCreate(title="")
 ```
+
+### BDD — pytest-bdd (Python)
+
+Les scénarios Gherkin dans `api/tests/features/` sont liés à pytest via la macro `scenarios()`
+au sommet de chaque fichier de step definitions. La fixture `context` (dict mutable) transporte
+l'état entre les steps Given/When/Then d'un même scénario.
+
+```python
+# Lier le fichier .feature
+scenarios("features/login_avatar.feature")
+
+# Partager l'état entre steps
+@given(parsers.parse('a registered user with email "{email}"'))
+def registered_user(client, context, email):
+    context["email"] = email
+    r = client.post("/auth/register", json={"email": email, "password": "Passw0rd!"})
+    context["user"] = r.json()
+
+@when("the user logs in with correct credentials")
+def login(client, context):
+    context["response"] = client.post("/auth/login",
+        json={"email": context["email"], "password": "Passw0rd!"})
+
+@then(parsers.parse("the login succeeds with status {code:d}"))
+def check_status(context, code):
+    assert context["response"].status_code == code
+```
+
+### BDD — @amiceli/vitest-cucumber (TypeScript)
+
+Les specs Gherkin dans `web/tests/features/` sont chargées via `loadFeature`. Chaque
+`Given`/`When`/`Then` tourne comme un `it()` vitest distinct.
+
+**Règle critique :** `afterEach(() => vi.unstubAllGlobals())` s'exécute entre chaque step.
+Placer `vi.stubGlobal('fetch', ...)` dans le step **`When`** (pas `Given`) pour que le mock
+soit actif au moment de l'appel réseau.
+
+```ts
+Scenario('Login returns an access token', ({ Given, When, Then }) => {
+  let result: TokenResponse;
+
+  Given('setup', () => { /* intentionally empty — mock set in When */ });
+
+  When('the api logs in', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonRes(SAMPLE_TOKEN)))  // ← ici
+    result = await api.login({ email: 'test@example.com', password: 'pass' });
+  });
+
+  Then('the result contains a token', () => {
+    expect(typeof result.access_token).toBe('string');
+  });
+});
+```
+
+**Note de compatibilité :** utiliser `@amiceli/vitest-cucumber@3.x` avec vitest 2.x.
+Les versions 6.x+ exigent vitest ≥ 4.
 
 ---
 
@@ -163,53 +262,42 @@ docs/update-readme
 hotfix/issue-description
 ```
 
-### Commit Messages (Gitmoji or Conventional)
+### Commit Messages (Conventional Commits)
 
-```bash
-# Use the interactive gitmoji tool
-bun run commit
+Le projet utilise le format **Conventional Commits**, validé automatiquement par commitlint en CI.
+
+```
+<type>(<scope>): <description>
 ```
 
-#### Gitmoji Format
+Types autorisés :
 
-`<emoji> <description>`
+| Type | Quand l'utiliser |
+|------|-----------------|
+| `feat` | Nouvelle fonctionnalité |
+| `fix` | Correction de bug |
+| `docs` | Documentation uniquement |
+| `style` | Formatage, espaces (pas de logique) |
+| `refactor` | Refactoring sans changement de comportement |
+| `perf` | Amélioration de performance |
+| `test` | Ajout ou correction de tests |
+| `chore` | Maintenance, dépendances |
+| `ci` | Modification des workflows CI |
+| `build` | Système de build, Docker |
+| `revert` | Annulation d'un commit précédent |
 
-Examples:
+Exemples valides :
 
-- `✨ Add task filtering endpoint`
-- `🐛 Fix database connection on startup`
-- `🐳 Add health check to API Dockerfile`
-- `📝 Document Docker Compose networking`
-- `🔒️ Restrict PostgreSQL to internal network`
+```
+feat(api): add pagination to GET /todos
+fix(web): prevent double submit on create form
+ci: add ESLint job to CI workflow
+build(docker): switch api to multi-stage Dockerfile
+docs: update pre-commit checklist
+```
 
-Common gitmojis:
-
-| Emoji | When to use |
-|-------|-------------|
-| ✨ | New feature |
-| 🐛 | Bug fix |
-| 📝 | Documentation |
-| 🐳 | Docker-related |
-| 🔒️ | Security fix |
-| ♻️ | Refactor |
-| 🔧 | Configuration |
-| ✅ | Add tests |
-| 🔥 | Remove code/files |
-| ⬆️ | Upgrade dependency |
-
-Full reference: [gitmoji.dev](https://gitmoji.dev)
-
-#### Conventional Commits Format
-
-`<type>(scope): <description>`
-
-Examples:
-
-- `feat(api): Add task filtering endpoint`
-- `fix(db): Fix connection retry on startup`
-- `docs: Update Docker Compose networking`
-
-Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
+La validation est faite par `commitlint.config.js` à la racine. En CI, tous les commits de la PR
+sont vérifiés par le job `commit-lint`.
 
 ---
 
@@ -244,4 +332,4 @@ def public_function(param: str) -> None:
 
 ---
 
-*Last updated: 2026-04-25*
+*Last updated: 2026-06-25*

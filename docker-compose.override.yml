@@ -1,0 +1,31 @@
+services:
+  db:
+    ports:
+      - "5432:5432"
+
+  api:
+    # Hot reload in dev — uvicorn watches for file changes
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    develop:
+      watch:
+        - action: sync
+          path: ./api
+          target: /app
+          ignore:
+            - .venv/
+            - __pycache__/
+            - "*.db"
+        - action: rebuild
+          path: api/pyproject.toml
+        - action: rebuild
+          path: api/uv.lock
+
+  web:
+    develop:
+      watch:
+        - action: rebuild
+          path: web/src
+        - action: rebuild
+          path: web/package.json
+        - action: rebuild
+          path: web/package-lock.json

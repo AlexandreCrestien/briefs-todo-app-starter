@@ -40,6 +40,16 @@ services:
         limits:
           cpus: "0.50"
           memory: 256M
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\"",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   web:
     build:
@@ -49,7 +59,8 @@ services:
     networks:
       - frontend
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     restart: unless-stopped
     deploy:
       resources:
